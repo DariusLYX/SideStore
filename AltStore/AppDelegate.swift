@@ -157,11 +157,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         }
         
         
-        Task.detached {
-            debugLog("[AppDelegate] Boot sequence starting...")
-            await AppBootManager.shared.performBootSequence()
-            debugLog("[AppDelegate] Boot sequence completed.")
-        }
+        debugLog("[AppDelegate] Boot sequence starting...")
+        AppBootManager.shared.startBootSequenceIfNeeded()
         
         
         let isFirstLaunch = (UserDefaults.standard.firstLaunch == nil)

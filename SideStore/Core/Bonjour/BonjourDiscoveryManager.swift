@@ -56,6 +56,13 @@ struct DiscoveredService: Identifiable, Hashable {
     }
 }
 
+struct DiscoveredEndpointCandidate: Sendable, Equatable {
+    let name: String
+    let port: UInt16
+    let addresses: [String]
+    let isLoopback: Bool
+}
+
 struct ResolvedServiceInfo: Identifiable, Equatable {
     var id: String { "\(domain)/\(type)/\(name)/\(hostname):\(port)" }
     let name: String
@@ -714,6 +721,409 @@ final class BonjourDiscoveryManager: NSObject, ObservableObject, NetServiceDeleg
         return addresses
     }
     
+    static func isLinkLocalIPv4(_ address: String) -> Bool {
+        let clean = address.trimmingCharacters(in: .whitespacesAndNewlines).strippingInterfaceScope
+        return clean.hasPrefix("169.254.")
+    }
+    
+    static func isValidConnectableAddress(_ rawAddress: String, includeIPv6: Bool = UserDefaults.standard.acceptIPv6ConnectionConfig) -> Bool {
+        let trimmed = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let clean = trimmed.strippingInterfaceScope
+        guard !clean.isEmpty else { return false }
+        
+        if clean.contains(":") {
+            guard includeIPv6 else { return false }
+            let lower = clean.lowercased()
+            if lower == "::" || lower.hasPrefix("ff") {
+                return false
+            }
+            return true
+        }
+        
+        // IPv4 validation & filtering (exclude 169.254.x.x link-local, catch-all, broadcast, multicast)
+        if clean.hasPrefix("169.254.") || clean == "0.0.0.0" || clean == "255.255.255.255" {
+            return false
+        }
+        var addr4 = in_addr()
+        guard inet_pton(AF_INET, clean, &addr4) == 1 else {
+            return false
+        }
+        let firstOctet = UInt8(clean.split(separator: ".").first.flatMap { UInt8($0) } ?? 0)
+        if firstOctet >= 224 && firstOctet <= 239 {
+            return false
+        }
+        return true
+    }
+    
+    static func filterValidAddresses(_ rawAddresses: [String], includeIPv6: Bool = UserDefaults.standard.acceptIPv6ConnectionConfig) -> [String] {
+        var seen = Set<String>()
+        var nonLoopbackV4: [String] = []
+        var loopbackV4: [String] = []
+        var v6: [String] = []
+        
+        for raw in rawAddresses {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isValidConnectableAddress(trimmed, includeIPv6: includeIPv6) else { continue }
+            guard seen.insert(trimmed).inserted else { continue }
+            
+            let clean = trimmed.strippingInterfaceScope
+            if clean.contains(":") {
+                v6.append(trimmed)
+            } else if clean.hasPrefix("127.") {
+                loopbackV4.append(trimmed)
+            } else {
+                nonLoopbackV4.append(trimmed)
+            }
+        }
+        return nonLoopbackV4 + loopbackV4 + v6
+    }
+    
+    private final class MultiServiceDiscoverySession: NSObject, NetServiceDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var isFinished = false
+        private var browser: NWBrowser?
+        private var connections: [NWConnection] = []
+        private var netServices: [NetService] = []
+        private var startedServiceKeys = Set<String>()
+        private var loopbackServiceNames = Set<String>()
+        private var candidatesByKey: [String: DiscoveredEndpointCandidate] = [:]
+        private var evaluatedCandidateKeys = Set<String>()
+        private var evalTasks: [Task<Void, Never>] = []
+        private var timeoutTask: Task<Void, Never>?
+        private var continuation: CheckedContinuation<[DiscoveredEndpointCandidate], Never>?
+        
+        private let acceptCandidate: (@Sendable (DiscoveredEndpointCandidate) async -> Bool)?
+        private let includeIPv6: Bool
+        
+        init(
+            continuation: CheckedContinuation<[DiscoveredEndpointCandidate], Never>,
+            includeIPv6: Bool,
+            acceptCandidate: (@Sendable (DiscoveredEndpointCandidate) async -> Bool)?
+        ) {
+            self.continuation = continuation
+            self.includeIPv6 = includeIPv6
+            self.acceptCandidate = acceptCandidate
+            super.init()
+        }
+        
+        func setBrowser(_ browser: NWBrowser) {
+            lock.lock()
+            let finished = isFinished
+            if !finished {
+                self.browser = browser
+            }
+            lock.unlock()
+            if finished {
+                browser.cancel()
+            }
+        }
+        
+        func setTimeoutTask(_ task: Task<Void, Never>) {
+            lock.lock()
+            let finished = isFinished
+            if !finished {
+                self.timeoutTask = task
+            }
+            lock.unlock()
+            if finished {
+                task.cancel()
+            }
+        }
+        
+        func registerServiceIfNeeded(key: String, name: String, isLoopback: Bool) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !isFinished else { return false }
+            if isLoopback {
+                loopbackServiceNames.insert(name)
+            }
+            return startedServiceKeys.insert(key).inserted
+        }
+        
+        func trackConnection(_ conn: NWConnection) {
+            lock.lock()
+            let finished = isFinished
+            if !finished {
+                connections.append(conn)
+            }
+            lock.unlock()
+            if finished {
+                conn.cancel()
+            }
+        }
+        
+        func trackNetService(_ service: NetService) {
+            lock.lock()
+            let finished = isFinished
+            if !finished {
+                netServices.append(service)
+            }
+            lock.unlock()
+            if finished {
+                DispatchQueue.main.async {
+                    service.stop()
+                }
+            }
+        }
+        
+        func recordResolved(name: String, port: UInt16, rawAddresses: [String], isLoopback: Bool) {
+            guard port > 0 else { return }
+            let filteredAddresses = BonjourDiscoveryManager.filterValidAddresses(rawAddresses, includeIPv6: includeIPv6)
+            let candidateKey = "\(name):\(port)"
+            
+            lock.lock()
+            guard !isFinished else {
+                lock.unlock()
+                return
+            }
+            let effectiveLoopback = isLoopback || loopbackServiceNames.contains(name)
+            if effectiveLoopback {
+                loopbackServiceNames.insert(name)
+            }
+            
+            var mergedAddresses = candidatesByKey[candidateKey]?.addresses ?? []
+            for addr in filteredAddresses where !mergedAddresses.contains(addr) {
+                mergedAddresses.append(addr)
+            }
+            let candidate = DiscoveredEndpointCandidate(
+                name: name,
+                port: port,
+                addresses: mergedAddresses,
+                isLoopback: effectiveLoopback
+            )
+            candidatesByKey[candidateKey] = candidate
+            let shouldEvaluate = acceptCandidate != nil && evaluatedCandidateKeys.insert(candidateKey).inserted
+            lock.unlock()
+            
+            debugLog("[BonjourDiscovery] discoverServices: resolved '\(name)' port=\(port), loopback=\(effectiveLoopback), validIPs=\(mergedAddresses)")
+            
+            if shouldEvaluate, let acceptCandidate {
+                let task = Task.detached(priority: .userInitiated) { [weak self] in
+                    let matched = await acceptCandidate(candidate)
+                    if matched {
+                        self?.finish(earlyMatch: candidate)
+                    }
+                }
+                lock.lock()
+                if isFinished {
+                    lock.unlock()
+                    task.cancel()
+                } else {
+                    evalTasks.append(task)
+                    lock.unlock()
+                }
+            }
+        }
+        
+        func finish(earlyMatch: DiscoveredEndpointCandidate? = nil) {
+            lock.lock()
+            guard !isFinished else {
+                lock.unlock()
+                return
+            }
+            isFinished = true
+            let continuation = self.continuation
+            self.continuation = nil
+            let browser = self.browser
+            self.browser = nil
+            let connections = self.connections
+            self.connections = []
+            let netServices = self.netServices
+            self.netServices = []
+            let evalTasks = self.evalTasks
+            self.evalTasks = []
+            let timeoutTask = self.timeoutTask
+            self.timeoutTask = nil
+            let collected = Array(self.candidatesByKey.values).sorted { lhs, rhs in
+                if lhs.isLoopback != rhs.isLoopback {
+                    return lhs.isLoopback && !rhs.isLoopback
+                }
+                if lhs.port != rhs.port {
+                    return lhs.port < rhs.port
+                }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+            lock.unlock()
+            
+            timeoutTask?.cancel()
+            for task in evalTasks {
+                task.cancel()
+            }
+            browser?.cancel()
+            for conn in connections {
+                conn.cancel()
+            }
+            if !netServices.isEmpty {
+                DispatchQueue.main.async {
+                    for ns in netServices {
+                        ns.delegate = nil
+                        ns.stop()
+                    }
+                }
+            }
+            
+            if let earlyMatch {
+                continuation?.resume(returning: [earlyMatch])
+            } else {
+                continuation?.resume(returning: collected)
+            }
+        }
+        
+        // NetServiceDelegate
+        func netServiceDidResolveAddress(_ sender: NetService) {
+            guard sender.port > 0, sender.port <= 65535 else { return }
+            let port = UInt16(sender.port)
+            let name = sender.name
+            let hostname = (sender.hostName ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let directAddresses = BonjourDiscoveryManager.addressesFromNetService(sender)
+            
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self = self else { return }
+                var allAddresses = directAddresses
+                if allAddresses.isEmpty && !hostname.isEmpty {
+                    allAddresses = BonjourDiscoveryManager.resolveHostToIPs(hostname)
+                }
+                self.recordResolved(name: name, port: port, rawAddresses: allAddresses, isLoopback: false)
+            }
+        }
+        
+        func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+            debugLog("[BonjourDiscovery] discoverServices: NetService failed to resolve '\(sender.name)': \(errorDict)")
+        }
+    }
+    
+    static func discoverServices(
+        ofType rawType: String,
+        namePrefix: String = "",
+        domain: String? = nil,
+        timeout: TimeInterval = 4.0,
+        acceptCandidate: (@Sendable (DiscoveredEndpointCandidate) async -> Bool)? = nil
+    ) async -> [DiscoveredEndpointCandidate] {
+        let typeWithoutDot = rawType.hasSuffix(".") ? String(rawType.dropLast()) : rawType
+        let netServiceType = typeWithoutDot.hasSuffix(".") ? typeWithoutDot : typeWithoutDot + "."
+        let descriptor = NWBrowser.Descriptor.bonjour(type: typeWithoutDot, domain: domain)
+        let parameters = typeWithoutDot.contains("_tcp") ? NWParameters.tcp : NWParameters.udp
+        parameters.includePeerToPeer = true
+        let includeIPv6 = UserDefaults.standard.acceptIPv6ConnectionConfig
+        let queue = DispatchQueue(label: "io.sidestore.bonjour.discover.\(UUID().uuidString)", qos: .userInitiated)
+        
+        debugLog("[BonjourDiscovery] discoverServices: starting NWBrowser for type='\(typeWithoutDot)', namePrefix='\(namePrefix)', domain=\(domain ?? "nil") (timeout: \(timeout)s)")
+        let browser = NWBrowser(for: descriptor, using: parameters)
+        
+        return await withCheckedContinuation { continuation in
+            let session = MultiServiceDiscoverySession(
+                continuation: continuation,
+                includeIPv6: includeIPv6,
+                acceptCandidate: acceptCandidate
+            )
+            session.setBrowser(browser)
+            
+            let timeoutTask = Task.detached(priority: .userInitiated) {
+                try? await Task.sleep(nanoseconds: UInt64(max(0.5, timeout) * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                debugLog("[BonjourDiscovery] discoverServices: timeout reached after \(timeout)s")
+                session.finish()
+            }
+            session.setTimeoutTask(timeoutTask)
+            
+            browser.browseResultsChangedHandler = { results, _ in
+                for res in results {
+                    guard case .service(let name, let type, let resDomain, _) = res.endpoint else { continue }
+                    guard namePrefix.isEmpty || name.localizedCaseInsensitiveContains(namePrefix) else { continue }
+                    
+                    let isLoopback = res.interfaces.contains {
+                        $0.type == .loopback || $0.name == "lo0" || $0.name.hasPrefix("lo")
+                    }
+                    let serviceKey = "\(resDomain)/\(type)/\(name)"
+                    guard session.registerServiceIfNeeded(key: serviceKey, name: name, isLoopback: isLoopback) else { continue }
+                    
+                    let ifaceNames = res.interfaces.map { $0.name }.joined(separator: ",")
+                    debugLog("[BonjourDiscovery] discoverServices: found '\(name)' (\(type)) ifaces=[\(ifaceNames)] loopback=\(isLoopback)")
+                    
+                    // 1) Resolve via NWConnection (background queue; per-connection failure does NOT abort the scan)
+                    let conn = NWConnection(to: res.endpoint, using: parameters)
+                    session.trackConnection(conn)
+                    
+                    let handleEndpoint: @Sendable (NWEndpoint, NWPath?) -> Void = { remote, path in
+                        var resolvedHost = ""
+                        var portVal: UInt16 = 0
+                        
+                        switch remote {
+                        case .hostPort(let host, let port):
+                            resolvedHost = "\(host)"
+                            portVal = port.rawValue
+                        case .service(let sName, _, let sDomain, _):
+                            let cleanDomain = sDomain.isEmpty ? "local" : (sDomain.hasSuffix(".") ? String(sDomain.dropLast()) : sDomain)
+                            resolvedHost = "\(sName).\(cleanDomain)"
+                            if let localEndpoint = path?.localEndpoint, case .hostPort(_, let p) = localEndpoint {
+                                portVal = p.rawValue
+                            }
+                        default:
+                            resolvedHost = name
+                        }
+                        
+                        guard portVal > 0 else { return }
+                        let cleanHost = resolvedHost.strippingInterfaceScope
+                        Task.detached(priority: .userInitiated) {
+                            var addrs: [String] = []
+                            if !resolvedHost.isEmpty {
+                                if cleanHost.contains(":") || cleanHost.filter({ $0 == "." }).count == 3 {
+                                    addrs.append(resolvedHost)
+                                } else {
+                                    addrs.append(contentsOf: Self.resolveHostToIPs(cleanHost))
+                                }
+                            }
+                            session.recordResolved(name: name, port: portVal, rawAddresses: addrs, isLoopback: isLoopback)
+                            conn.cancel()
+                        }
+                    }
+                    
+                    conn.pathUpdateHandler = { path in
+                        if let remote = path.remoteEndpoint, case .hostPort = remote {
+                            handleEndpoint(remote, path)
+                        }
+                    }
+                    
+                    conn.stateUpdateHandler = { state in
+                        switch state {
+                        case .ready, .waiting:
+                            if let path = conn.currentPath, let remote = path.remoteEndpoint {
+                                handleEndpoint(remote, path)
+                            }
+                        case .failed(let err):
+                            debugLog("[BonjourDiscovery] discoverServices: NWConnection for '\(name)' failed (\(err)), continuing with other resolvers")
+                            conn.cancel()
+                        default:
+                            break
+                        }
+                    }
+                    conn.start(queue: queue)
+                    
+                    // 2) Parallel NetService SRV resolution on main RunLoop (reads port directly from mDNSResponder)
+                    let netDomain = resDomain.isEmpty ? "local." : (resDomain.hasSuffix(".") ? resDomain : resDomain + ".")
+                    let resolveTimeout = max(1.0, timeout - 0.2)
+                    DispatchQueue.main.async {
+                        let ns = NetService(domain: netDomain, type: netServiceType, name: name)
+                        ns.delegate = session
+                        ns.schedule(in: .main, forMode: .common)
+                        session.trackNetService(ns)
+                        ns.resolve(withTimeout: resolveTimeout)
+                    }
+                }
+            }
+            
+            browser.stateUpdateHandler = { state in
+                if case .failed(let err) = state {
+                    debugLog("[BonjourDiscovery] discoverServices: browser failed with error: \(err)")
+                    session.finish()
+                }
+            }
+            
+            browser.start(queue: queue)
+        }
+    }
+    
     private final class OneShotResolver: @unchecked Sendable {
         private let lock = NSLock()
         private var isResumed = false
@@ -834,8 +1244,8 @@ final class BonjourDiscoveryManager: NSObject, ObservableObject, NetServiceDeleg
                         }
                         
                         guard portVal > 0 else { return }
-                        let ips = resolveHostToIPs(resolvedHost)
-                        let finalHost = ips.first ?? resolvedHost
+                        let ips = filterValidAddresses(resolveHostToIPs(resolvedHost))
+                        guard let finalHost = ips.first ?? (!isLinkLocalIPv4(resolvedHost) ? resolvedHost : nil) else { return }
                         debugLog("[BonjourDiscovery] Auto-resolved '\(name)' via pathUpdate to \(finalHost):\(portVal)")
                         resolver.resumeOnce((host: finalHost, port: portVal))
                     }
@@ -864,8 +1274,8 @@ final class BonjourDiscoveryManager: NSObject, ObservableObject, NetServiceDeleg
                         }
                         
                         guard portVal > 0 else { return }
-                        let ips = resolveHostToIPs(resolvedHost)
-                        let finalHost = ips.first ?? resolvedHost
+                        let ips = filterValidAddresses(resolveHostToIPs(resolvedHost))
+                        guard let finalHost = ips.first ?? (!isLinkLocalIPv4(resolvedHost) ? resolvedHost : nil) else { return }
                         debugLog("[BonjourDiscovery] Auto-resolved '\(name)' to \(finalHost):\(portVal)")
                         resolver.resumeOnce((host: finalHost, port: portVal))
                         

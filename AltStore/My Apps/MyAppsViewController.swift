@@ -143,8 +143,8 @@ class MyAppsViewController: UICollectionViewController
         
         if minimuxerStatusCheckTask == nil {
             minimuxerStatusCheckTask = Task {
-                let status = await isMinimuxerReady()
-                updateStatusDot(isReady: status.isSuccess)
+                let isReady = await isMinimuxerReadyWithRecovery()
+                updateStatusDot(isReady: isReady)
                 // Listen to subsequent updates reactively
                 for await result in minimuxerStatusPublisher.values {
                     guard !Task.isCancelled else { break }

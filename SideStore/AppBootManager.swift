@@ -10,7 +10,7 @@ import Foundation
 import UIKit
 import Minimuxer
 
-public final class AppBootManager {
+public final class AppBootManager: @unchecked Sendable {
     public static let shared = AppBootManager()
     
     private let lock = NSLock()
@@ -27,7 +27,116 @@ public final class AppBootManager {
         set { lock.withLock { cachedNeedsSideJITPrompt = newValue } }
     }
     
+    private actor BootCoordinator {
+        private var minimuxerBootTask: Task<Void, Never>?
+        private var hasCompletedInitialMinimuxerBoot = false
+        
+        func runMinimuxerBootIfNeeded(_ work: @escaping @Sendable () async -> Void) async {
+            if let existing = minimuxerBootTask {
+                await existing.value
+                return
+            }
+            if hasCompletedInitialMinimuxerBoot {
+                return
+            }
+            let task = Task.detached(priority: .userInitiated) {
+                await work()
+            }
+            minimuxerBootTask = task
+            await task.value
+            minimuxerBootTask = nil
+            hasCompletedInitialMinimuxerBoot = true
+        }
+        
+        func waitForMinimuxerBoot(timeout: TimeInterval, startIfNeeded: @escaping @Sendable () async -> Void) async {
+            if hasCompletedInitialMinimuxerBoot && minimuxerBootTask == nil {
+                return
+            }
+            let task: Task<Void, Never>
+            if let existing = minimuxerBootTask {
+                task = existing
+            } else {
+                let newTask = Task.detached(priority: .userInitiated) {
+                    await startIfNeeded()
+                }
+                minimuxerBootTask = newTask
+                task = newTask
+            }
+            
+            final class OneShotWaiter: @unchecked Sendable {
+                private let lock = NSLock()
+                private var continuation: CheckedContinuation<Void, Never>?
+                
+                init(_ continuation: CheckedContinuation<Void, Never>) {
+                    self.continuation = continuation
+                }
+                
+                func resumeOnce() {
+                    lock.lock()
+                    let cont = continuation
+                    continuation = nil
+                    lock.unlock()
+                    cont?.resume()
+                }
+            }
+            
+            await withCheckedContinuation { continuation in
+                let waiter = OneShotWaiter(continuation)
+                let timerTask = Task.detached(priority: .userInitiated) {
+                    try? await Task.sleep(nanoseconds: UInt64(max(0.5, timeout) * 1_000_000_000))
+                    waiter.resumeOnce()
+                }
+                Task.detached(priority: .userInitiated) {
+                    await task.value
+                    timerTask.cancel()
+                    waiter.resumeOnce()
+                }
+            }
+        }
+        
+        func markMinimuxerBootFinished() {
+            minimuxerBootTask = nil
+            hasCompletedInitialMinimuxerBoot = true
+        }
+    }
+    
+    private let bootCoordinator = BootCoordinator()
+    
     private init() {}
+    
+    public nonisolated func startBootSequenceIfNeeded() {
+        Task.detached(priority: .userInitiated) {
+            await self.performBootSequence()
+        }
+    }
+    
+    public nonisolated func waitForMinimuxerBootIfNeeded(timeout: TimeInterval = 10.0) async {
+        await bootCoordinator.waitForMinimuxerBoot(timeout: timeout) {
+            await self.performMinimuxerBoot()
+            await self.bootCoordinator.markMinimuxerBootFinished()
+        }
+    }
+    
+    private nonisolated func performMinimuxerBoot() async {
+        debugLog("[AppBootManager] performBootSequence(): Minimuxer check starting")
+        defer { debugLog("[AppBootManager] performBootSequence(): Minimuxer check completed") }
+        
+        debugLog("[AppBootManager] Migrating pairing files if needed...")
+        PairingFileManager.shared.migratePairingFilesIfNeeded()
+        
+        guard let pf = PairingFileManager.shared.fetchPairingFile() else {
+            #if !targetEnvironment(simulator)
+            self.needsPairingPrompt = true
+            #endif
+            return
+        }
+
+        do {
+            try await self.startMinimuxer(pairingFile: pf)
+        } catch {
+            debugLog("[AppBootManager] Failed to start minimuxer: \(error)")
+        }
+    }
     
 
     public nonisolated func startMinimuxer(pairingFile: String) async throws {
@@ -127,23 +236,8 @@ public final class AppBootManager {
         }()
         
         async let minimuxerCheck: Void = {
-            debugLog("[AppBootManager] performBootSequence(): Minimuxer check starting")
-            defer { debugLog("[AppBootManager] performBootSequence(): Minimuxer check completed") }
-            
-            debugLog("[AppBootManager] Migrating pairing files if needed...")
-            PairingFileManager.shared.migratePairingFilesIfNeeded()
-            
-            guard let pf = PairingFileManager.shared.fetchPairingFile() else {
-                #if !targetEnvironment(simulator)
-                self.needsPairingPrompt = true
-                #endif
-                return
-            }
-
-            do {
-                try await self.startMinimuxer(pairingFile: pf)
-            } catch {
-                debugLog("[AppBootManager] Failed to start minimuxer: \(error)")
+            await self.bootCoordinator.runMinimuxerBootIfNeeded {
+                await self.performMinimuxerBoot()
             }
         }()
         

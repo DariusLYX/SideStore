@@ -57,61 +57,200 @@ var ddiMountPath: String {
     FileManager.default.documentsDirectory.absoluteString
 }
 
-private func resolveDiscoveredRemotePairingPort() async -> UInt16? {
-    guard UserDefaults.standard.isAutoRetryRemotePairingPortEnabled else {
-        return nil
-    }
-    let overridePort = UserDefaults.standard.remotePairingPortOverride
-    if overridePort > 0 && overridePort <= 65535 {
-        return UInt16(overridePort)
-    }
-    if let resolved = await BonjourDiscoveryManager.resolveFirstService(
-        ofType: AppConstants.Minimuxer.remotePairingDaemonServiceType,
-        timeout: AppConstants.Bonjour.defaultDiscoveryTimeout,
-        isPreferredCandidate: { res in
-            res.interfaces.contains { $0.name == "lo0" || $0.name.hasPrefix("lo") }
-        }
-    ) {
-        debugLog("[SideStore] Discovered RemotePairing port via Bonjour: \(resolved.port)")
-        UserDefaults.standard.lastDiscoveredRemotePairingPort = Int(resolved.port)
-        return resolved.port
-    }
-    return nil
+private enum RemotePairingRetryContext {
+    @TaskLocal static var isRetrying = false
 }
 
-private var lastRemotePairingPortResolveTime: Date = .distantPast
-private var activeRemotePairingPortResolveTask: Task<UInt16?, Never>?
+private func probeTCPAsync(ip: String, port: UInt16, timeoutMs: Int) async -> Bool {
+    await Task.detached(priority: .userInitiated) {
+        NetworkUtils.testTCP(ip: ip, port: port, timeoutMs: timeoutMs)
+    }.value
+}
 
-private func resolveDiscoveredRemotePairingPortThrottled() async -> UInt16? {
-    let overridePort = UserDefaults.standard.remotePairingPortOverride
-    if overridePort > 0 && overridePort <= 65535 {
-        return UInt16(overridePort)
+private func configuredDeviceIPsForPortProbe() async -> [String] {
+    let (useLocalVPN, overrideIp, tunnelPeerIp, remoteServerIp) = await MainActor.run {
+        let config = ConnectionConfig.shared
+        return (
+            config.useLocalVPN,
+            config.overrideTunnelPeerIp,
+            config.tunnelPeerIp,
+            config.remoteServerIp
+        )
     }
 
-    let now = Date()
-    guard now.timeIntervalSince(lastRemotePairingPortResolveTime) > 5.0 else {
+    var rawCandidates: [String] = []
+    if useLocalVPN {
+        rawCandidates.append(overrideIp)
+        if let tunnelPeerIp {
+            rawCandidates.append(tunnelPeerIp)
+        }
+        rawCandidates.append(AppConstants.Connection.defaultOverrideIP)
+    } else {
+        rawCandidates.append(remoteServerIp)
+    }
+
+    return BonjourDiscoveryManager.filterValidAddresses(rawCandidates)
+}
+
+private func persistRecoveredRemotePairingPort(_ port: UInt16) {
+    UserDefaults.standard.lastDiscoveredRemotePairingPort = Int(port)
+    let existingOverride = UserDefaults.standard.remotePairingPortOverride
+    if existingOverride > 0 && existingOverride != Int(port) {
+        debugLog("[SideStore] Updating stale RemotePairing port override in Connection Config: \(existingOverride) -> \(port)")
+        UserDefaults.standard.remotePairingPortOverride = Int(port)
+    }
+    remotePairingPortCache = port
+    minimuxer.set(MinimuxerParams(remotePairingPort: port))
+}
+
+private actor RemotePairingPortRecoveryCoordinator {
+    static let shared = RemotePairingPortRecoveryCoordinator()
+
+    private var inFlightTask: Task<UInt16?, Never>?
+    private var lastAttemptTime: Date = .distantPast
+    private var lastVerifiedPort: UInt16?
+
+    private let cooldownInterval: TimeInterval = 5.0
+    private let discoveryTimeout: TimeInterval = 4.0
+
+    func recoverPort(failedPort: UInt16) async -> UInt16? {
+        guard UserDefaults.standard.isAutoRetryRemotePairingPortEnabled else {
+            return nil
+        }
+
+        if let existing = inFlightTask {
+            return await existing.value
+        }
+
+        let now = Date()
+        if now.timeIntervalSince(lastAttemptTime) < cooldownInterval {
+            if let cached = lastVerifiedPort, cached != failedPort {
+                debugLog("[SideStore] Reusing recently verified RemotePairing port \(cached) within cooldown")
+                persistRecoveredRemotePairingPort(cached)
+                return cached
+            }
+            debugLog("[SideStore] Skipping RemotePairing Bonjour rescan (within \(cooldownInterval)s cooldown)")
+            return nil
+        }
+
+        let probeTimeoutMs = max(500, min(deviceProbeTimeoutCache, 2000))
+        let task = Task<UInt16?, Never> {
+            await Self.performDiscoveryAndVerification(
+                failedPort: failedPort,
+                discoveryTimeout: discoveryTimeout,
+                probeTimeoutMs: probeTimeoutMs
+            )
+        }
+        inFlightTask = task
+        let verifiedPort = await task.value
+        inFlightTask = nil
+        lastAttemptTime = Date()
+        if let verifiedPort {
+            lastVerifiedPort = verifiedPort
+            persistRecoveredRemotePairingPort(verifiedPort)
+        }
+        return verifiedPort
+    }
+
+    private static func performDiscoveryAndVerification(
+        failedPort: UInt16,
+        discoveryTimeout: TimeInterval,
+        probeTimeoutMs: Int
+    ) async -> UInt16? {
+        let configuredIPs = await configuredDeviceIPsForPortProbe()
+        debugLog("[SideStore] RemotePairing port recovery starting (failedPort=\(failedPort), configuredIPs=\(configuredIPs))")
+
+        // If user explicitly configured a different override port than the one that failed, test it first
+        let overridePort = UserDefaults.standard.remotePairingPortOverride
+        if overridePort > 0 && overridePort <= 65535 {
+            let candidateOverride = UInt16(overridePort)
+            if candidateOverride != failedPort {
+                for ip in configuredIPs {
+                    if await probeTCPAsync(ip: ip, port: candidateOverride, timeoutMs: probeTimeoutMs) {
+                        debugLog("[SideStore] Verified configured override RemotePairing endpoint \(ip):\(candidateOverride)")
+                        return candidateOverride
+                    }
+                }
+            }
+        }
+
+        // Scan _remotepairing._tcp with bounded timeout; exit early as soon as configured Device IP + discovered port passes TCP probe
+        final class MatchBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var matchedPort: UInt16?
+
+            func setIfNil(_ port: UInt16) {
+                lock.lock()
+                if matchedPort == nil {
+                    matchedPort = port
+                }
+                lock.unlock()
+            }
+
+            func get() -> UInt16? {
+                lock.lock()
+                defer { lock.unlock() }
+                return matchedPort
+            }
+        }
+
+        let earlyMatch = MatchBox()
+        let candidates = await BonjourDiscoveryManager.discoverServices(
+            ofType: AppConstants.Minimuxer.remotePairingDaemonServiceType,
+            timeout: discoveryTimeout,
+            acceptCandidate: { candidate in
+                guard candidate.port > 0 else { return false }
+                for ip in configuredIPs {
+                    if await probeTCPAsync(ip: ip, port: candidate.port, timeoutMs: probeTimeoutMs) {
+                        debugLog("[SideStore] Verified drifted RemotePairing port \(candidate.port) on configured Device IP \(ip) (service='\(candidate.name)', loopback=\(candidate.isLoopback))")
+                        earlyMatch.setIfNil(candidate.port)
+                        return true
+                    }
+                }
+                return false
+            }
+        )
+
+        if let matchedPort = earlyMatch.get() {
+            return matchedPort
+        }
+
+        // Secondary fallback: probe other valid (non-link-local) addresses from discovered services
+        let configuredSet = Set(configuredIPs)
+        var testedPairs = Set<String>()
+        for candidate in candidates where candidate.port > 0 {
+            for addr in candidate.addresses where !configuredSet.contains(addr) {
+                let pairKey = "\(addr):\(candidate.port)"
+                guard testedPairs.insert(pairKey).inserted else { continue }
+                if await probeTCPAsync(ip: addr, port: candidate.port, timeoutMs: probeTimeoutMs) {
+                    debugLog("[SideStore] Verified drifted RemotePairing port \(candidate.port) on discovered fallback address \(addr) (service='\(candidate.name)', loopback=\(candidate.isLoopback))")
+                    return candidate.port
+                }
+            }
+        }
+
+        debugLog("[SideStore] RemotePairing port recovery finished with no reachable endpoint (\(candidates.count) Bonjour candidate(s) checked)")
         return nil
     }
+}
 
-    if let inFlight = activeRemotePairingPortResolveTask {
-        return await inFlight.value
+private func shouldTreatUnknownProtocolAsRemotePairing() -> Bool {
+    if let preferred = PairingFileManager.shared.preferredProtocol {
+        return preferred == .rppairing
     }
-
-    let task = Task<UInt16?, Never> {
-        defer {
-            activeRemotePairingPortResolveTask = nil
-            lastRemotePairingPortResolveTime = Date()
-        }
-        return await resolveDiscoveredRemotePairingPort()
+    if let persisted = PairingFileManager.shared.persistedActiveProtocol {
+        return persisted == .rppairing
     }
-    activeRemotePairingPortResolveTask = task
-    return await task.value
+    if #available(iOS 17, tvOS 17, *) {
+        return true
+    }
+    return false
 }
 
 private func isRetriableRemotePairingError(_ error: Error) -> Bool {
     if let minErr = error as? MinimuxerError {
         switch minErr {
-        case .noDevice, .notReachable:
+        case .noDevice, .notReachable, .invalidVPN, .connect, .fetchUDID:
             return true
         default:
             return false
@@ -119,7 +258,7 @@ private func isRetriableRemotePairingError(_ error: Error) -> Bool {
     }
     if let opErr = error as? OperationError {
         switch opErr {
-        case .noDevice, .notReachable, .unknownUDID:
+        case .noDevice, .notReachable, .invalidVPN, .unknownUDID:
             return true
         default:
             return false
@@ -132,18 +271,21 @@ private func withRemotePairingRetry<T>(_ operation: () async throws -> T) async 
     do {
         return try await operation()
     } catch {
-        guard UserDefaults.standard.isAutoRetryRemotePairingPortEnabled,
+        guard !RemotePairingRetryContext.isRetrying,
+              UserDefaults.standard.isAutoRetryRemotePairingPortEnabled,
               minimuxer.gateway.pairingFileType == .rppairing,
-              isRetriableRemotePairingError(error) else 
+              isRetriableRemotePairingError(error) else
         {
             throw error
         }
 
-        if let newPort = await resolveDiscoveredRemotePairingPortThrottled(), newPort != remotePairingPortCache {
-            debugLog("[SideStore] Operation failed with retriable error (\(error)), updating RemotePairing port from \(remotePairingPortCache) -> \(newPort) and retrying...")
-            remotePairingPortCache = newPort
-            minimuxer.set(MinimuxerParams(remotePairingPort: newPort))
-            return try await operation()
+        let currentPort = minimuxer.gateway.getPort(for: .rppairing)
+        if let recoveredPort = await RemotePairingPortRecoveryCoordinator.shared.recoverPort(failedPort: currentPort) {
+            debugLog("[SideStore] Operation failed with retriable error (\(error)); recovered RemotePairing port \(currentPort) -> \(recoveredPort), refreshing endpoint and retrying once...")
+            await minimuxer.network.refreshEndpoint()
+            return try await RemotePairingRetryContext.$isRetrying.withValue(true) {
+                try await operation()
+            }
         }
         throw error
     }
@@ -179,15 +321,17 @@ func bindConnectionConfig() async {
             }
             switch failed.protocolType {
                 case .rppairing:
-                    if let discovered = await resolveDiscoveredRemotePairingPort() {
-                        remotePairingPortCache = discovered
-                        minimuxer.set(MinimuxerParams(remotePairingPort: discovered))
+                    if let discovered = await RemotePairingPortRecoveryCoordinator.shared.recoverPort(failedPort: failed.port) {
                         return ServicePort(protocolType: .rppairing, port: discovered)
                     }
                     return failed
                 case .lockdown:
                     return ServicePort(protocolType: .lockdown, port: AppConstants.Minimuxer.lockdowndPort)
                 case .unknown:
+                    if shouldTreatUnknownProtocolAsRemotePairing(),
+                       let discovered = await RemotePairingPortRecoveryCoordinator.shared.recoverPort(failedPort: failed.port) {
+                        return ServicePort(protocolType: .unknown, port: discovered)
+                    }
                     return failed
             }
         }
@@ -204,7 +348,22 @@ public func isMinimuxerReady() async -> Result<Bool, MinimuxerError> {
     return await minimuxer.core.isReady(withNetworkCheck: !isEnabled)
 }
 
+public func isMinimuxerReadyWithRecovery() async -> Bool {
+    await AppBootManager.shared.waitForMinimuxerBootIfNeeded()
+    do {
+        try await withRemotePairingRetry {
+            if case .failure(let error) = await isMinimuxerReady() {
+                throw error.asOperationError
+            }
+        }
+        return true
+    } catch {
+        return false
+    }
+}
+
 public func ensureMinimuxerReady() async throws {
+    await AppBootManager.shared.waitForMinimuxerBootIfNeeded()
     if CellularRefreshManager.shared.isEnabled && UserDefaults.standard.enableEMPforWireguard {
         throw OperationError.invalidVPN(
             reason: "WireGuard VPN is not supported with Cellular Refresh because iOS pauses the WireGuard tunnel when cellular data is toggled off."
@@ -260,6 +419,8 @@ func minimuxerStart(_ pairingFile: String, preferred: PairingProtocol? = nil) as
     try await withRemotePairingRetry {
         try await minimuxer.core.start(pairingFile: pairingFile, mountPath: ddiMountPath, preferred: preferred)
     }
+    // Refresh endpoint after gateway.start() so pairingFileType (.rppairing) is known during TCP probe & port recovery
+    await minimuxer.network.refreshEndpoint()
     #endif
 }
 

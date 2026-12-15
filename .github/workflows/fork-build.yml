@@ -41,8 +41,15 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Install build tools
-        run: brew install ldid xcbeautify
+      - name: Install ldid
+        run: |
+          ARCH=$(uname -m)
+          LDID_ASSET="ldid_macosx_${ARCH}"
+          echo "Installing ${LDID_ASSET}..."
+          curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/${LDID_ASSET}" -o /tmp/ldid
+          chmod +x /tmp/ldid
+          sudo mv /tmp/ldid /usr/local/bin/ldid
+          which ldid
 
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1
@@ -90,7 +97,12 @@ jobs:
           python3 scripts/ci/workflow.py clean-spm-cache
 
       - name: Build unsigned SideStore.ipa
-        run: python3 scripts/ci/workflow.py build
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          NSUnbufferedIO=YES make -B build 2>&1 | tee -a build/logs/build.log
+          make fakesign 2>&1 | tee -a build/logs/build.log
+          make ipa 2>&1 | tee -a build/logs/build.log
 
       - name: Verify IPA artifact
         run: |

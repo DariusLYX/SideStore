@@ -1,0 +1,114 @@
+name: Fork SideStore Build
+
+on:
+  push:
+    branches:
+      - develop
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - '.editorconfig'
+      - '.gitignore'
+  workflow_dispatch:
+    inputs:
+      clean_cache:
+        description: 'Clean DerivedData & SwiftPM cache before building'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Unsigned SideStore IPA
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install build tools
+        run: brew install ldid xcbeautify
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+          ldid -h 2>&1 | head -n 1 || true
+
+      - name: Configure build version
+        run: |
+          BUILD_NUM="${{ github.run_number }}"
+          MARKETING_VERSION=$(python3 scripts/ci/workflow.py get-marketing-version)
+          SHORT_COMMIT=$(python3 scripts/ci/workflow.py commit-id)
+          NORMALIZED_VERSION=$(python3 scripts/ci/workflow.py compute-normalized \
+            "$MARKETING_VERSION" \
+            "$BUILD_NUM" \
+            "$SHORT_COMMIT")
+
+          python3 scripts/ci/workflow.py set-marketing-version "$NORMALIZED_VERSION"
+
+          echo "SHORT_COMMIT=$SHORT_COMMIT" >> "$GITHUB_ENV"
+          echo "MARKETING_VERSION=$NORMALIZED_VERSION" >> "$GITHUB_ENV"
+
+      - name: Restore Xcode & SwiftPM cache
+        if: ${{ inputs.clean_cache != true }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/Library/Developer/Xcode/DerivedData
+            ~/Library/Caches/org.swift.swiftpm
+          key: fork-xcode-cache-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Dependencies/minimuxer/Package.resolved') }}-${{ github.sha }}
+          restore-keys: |
+            fork-xcode-cache-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Dependencies/minimuxer/Package.resolved') }}-
+            fork-xcode-cache-${{ runner.os }}-${{ github.ref_name }}-
+
+      - name: Clean caches (when requested)
+        if: ${{ inputs.clean_cache == true }}
+        run: |
+          python3 scripts/ci/workflow.py clean
+          python3 scripts/ci/workflow.py clean-derived-data
+          python3 scripts/ci/workflow.py clean-spm-cache
+
+      - name: Build unsigned SideStore.ipa
+        run: python3 scripts/ci/workflow.py build
+
+      - name: Verify IPA artifact
+        run: |
+          test -f SideStore.ipa
+          ls -lh SideStore.ipa
+
+      - name: Save Xcode & SwiftPM cache
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/Library/Developer/Xcode/DerivedData
+            ~/Library/Caches/org.swift.swiftpm
+          key: fork-xcode-cache-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Dependencies/minimuxer/Package.resolved') }}-${{ github.sha }}
+
+      - name: Upload SideStore.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-${{ env.MARKETING_VERSION }}
+          path: SideStore.ipa
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ env.MARKETING_VERSION }}
+          path: build/logs/build.log
+          if-no-files-found: ignore

@@ -82,6 +82,12 @@ public class Keychain
     @KeychainItem(key: "adiPb")
     public var adiPb: String?
 
+    @KeychainItem(key: "adiPbByServer")
+    public var adiPbByServerData: Data?
+
+    @KeychainItem(key: "adiPbServerKey")
+    public var adiPbServerKey: String?
+
     @KeychainItem(key: "deviceUDID")
     public var deviceUDID: String?
 
@@ -160,7 +166,9 @@ public class Keychain
 
         if !keepAnisetteData {
             self.adiPb = nil
-            debugLog("[Keychain] Cleared Anisette ADI data (adiPb).")
+            self.adiPbByServerData = nil
+            self.adiPbServerKey = nil
+            debugLog("[Keychain] Cleared Anisette ADI data (adiPb and per-server cache).")
         } else {
             debugLog("[Keychain] Preserved Anisette ADI data (adiPb).")
         }

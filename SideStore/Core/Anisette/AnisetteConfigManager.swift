@@ -45,6 +45,7 @@ public struct AnisetteConfig: Codable, Equatable {
 
 public actor AnisetteConfigManager {
     public static let shared = AnisetteConfigManager()
+    public static let onDeviceBlobKey = "on-device-anisette"
     
     public nonisolated var anisetteIdentifier: String? {
         get { Keychain.shared.identifier }
@@ -53,7 +54,120 @@ public actor AnisetteConfigManager {
     
     public nonisolated var anisetteAdiBlob: String? {
         get { Keychain.shared.adiPb }
-        set { Keychain.shared.adiPb = newValue }
+        set {
+            Keychain.shared.adiPb = newValue
+            Keychain.shared.adiPbServerKey = nil
+            if newValue == nil {
+                Keychain.shared.adiPbByServerData = nil
+            }
+        }
+    }
+
+    public nonisolated static func serverBlobKey(for serverURL: URL) -> String {
+        if let comps = URLComponents(url: serverURL, resolvingAgainstBaseURL: false),
+           let host = comps.host?.lowercased(), !host.isEmpty {
+            let scheme = (comps.scheme ?? "https").lowercased()
+            let portSuffix: String
+            if let port = comps.port,
+               !((scheme == "https" && port == 443) || (scheme == "http" && port == 80)) {
+                portSuffix = ":\(port)"
+            } else {
+                portSuffix = ""
+            }
+            let trimmedPath = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let pathSuffix = trimmedPath.isEmpty ? "" : "/\(trimmedPath)"
+            return "\(scheme)://\(host)\(portSuffix)\(pathSuffix)"
+        }
+        return serverURL.absoluteString
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+    }
+
+    /// Apple's GSA edge rejects X-Mme-Client-Info values whose OS label is `macOS;`
+    /// (HTTP 503 since 2026-11-20). Normalize `<macOS;` -> `<Mac OS X;` on read/save
+    /// so defaults, remote-synced configs (e.g. jkcoxson), and overrides work reliably.
+    public nonisolated static func sanitizeClientInfo(_ clientInfo: String) -> String {
+        var sanitized = clientInfo
+        var didReplace = false
+        for needle in ["<macOS;", "<macos;"] {
+            let parts = sanitized.components(separatedBy: needle)
+            if parts.count > 1 {
+                sanitized = parts.joined(separator: "<Mac OS X;")
+                didReplace = true
+            }
+        }
+        if didReplace {
+            debugLog("[AnisetteConfigManager] Sanitized client info OS label 'macOS;' -> 'Mac OS X;'.")
+        }
+        return sanitized
+    }
+
+    private func loadServerAdiBlobs() -> [String: String] {
+        guard let data = Keychain.shared.adiPbByServerData,
+              let decoded = try? Foundation.JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func persistServerAdiBlobs(_ blobs: [String: String]) {
+        if blobs.isEmpty {
+            Keychain.shared.adiPbByServerData = nil
+            return
+        }
+        if let data = try? Foundation.JSONEncoder().encode(blobs) {
+            Keychain.shared.adiPbByServerData = data
+        }
+    }
+
+    public func adiBlob(forServerKey serverKey: String) -> Data? {
+        let blobs = loadServerAdiBlobs()
+        if let base64 = blobs[serverKey],
+           let decoded = Data(base64Encoded: base64, options: .ignoreUnknownCharacters),
+           !decoded.isEmpty {
+            return decoded
+        }
+
+        // Legacy migration / backup import fallback: only reuse the single legacy Keychain
+        // adiPb when it has no recorded owner yet or already belongs to this server.
+        let legacyOwner = Keychain.shared.adiPbServerKey
+        if (legacyOwner == nil || legacyOwner == serverKey),
+           let legacyBase64 = Keychain.shared.adiPb,
+           let decoded = Data(base64Encoded: legacyBase64, options: .ignoreUnknownCharacters),
+           !decoded.isEmpty {
+            return decoded
+        }
+
+        return nil
+    }
+
+    public func saveAdiBlob(_ blob: Data, forServerKey serverKey: String) {
+        guard !blob.isEmpty else { return }
+        let encoded = blob.base64EncodedString()
+        var blobs = loadServerAdiBlobs()
+        blobs[serverKey] = encoded
+        persistServerAdiBlobs(blobs)
+        Keychain.shared.adiPb = encoded
+        Keychain.shared.adiPbServerKey = serverKey
+    }
+
+    public func recordSuccessfulBlobReuse(_ blob: Data, forServerKey serverKey: String) {
+        guard !blob.isEmpty else { return }
+        let blobs = loadServerAdiBlobs()
+        if blobs[serverKey] == nil || Keychain.shared.adiPbServerKey != serverKey {
+            saveAdiBlob(blob, forServerKey: serverKey)
+        }
+    }
+
+    public func clearAdiBlob(forServerKey serverKey: String) {
+        var blobs = loadServerAdiBlobs()
+        if blobs.removeValue(forKey: serverKey) != nil {
+            persistServerAdiBlobs(blobs)
+        }
+        if Keychain.shared.adiPbServerKey == nil || Keychain.shared.adiPbServerKey == serverKey {
+            Keychain.shared.adiPb = nil
+            Keychain.shared.adiPbServerKey = nil
+        }
     }
     
     public func resolveDeviceIdentifier() -> UUID {
@@ -130,7 +244,8 @@ public actor AnisetteConfigManager {
             return config
         }()
 
-        let resolvedClientInfo   = (udClientInfo?.isEmpty == false ? udClientInfo : fileConfig?.clientInfo) ?? AppConstants.Anisette.defaultClientInfo
+        let rawClientInfo        = (udClientInfo?.isEmpty == false ? udClientInfo : fileConfig?.clientInfo) ?? AppConstants.Anisette.defaultClientInfo
+        let resolvedClientInfo   = Self.sanitizeClientInfo(rawClientInfo)
         let resolvedUserAgent    = (udUserAgent?.isEmpty == false ? udUserAgent : fileConfig?.userAgent) ?? AppConstants.Anisette.defaultUserAgent
         let resolvedDeviceID     = (udDeviceID?.isEmpty == false ? udDeviceID : fileConfig?.customDeviceID)
         let resolvedLocalUserID  = (udLocalUserID?.isEmpty == false ? udLocalUserID : fileConfig?.customLocalUserID)
@@ -155,8 +270,11 @@ public actor AnisetteConfigManager {
 
     public func makeRequestHeaders() -> AnisetteRequestHeaders {
         let config = loadConfig()
+        let rawClientInfo = config.clientInfo.isEmpty ? AppConstants.Anisette.defaultClientInfo : config.clientInfo
+        let clientInfo = Self.sanitizeClientInfo(rawClientInfo)
+        debugLog("[AnisetteConfigManager] Resolved Anisette clientInfo: \(clientInfo)")
         return AnisetteRequestHeaders().with {
-            $0.clientInfo = config.clientInfo.isEmpty ? AppConstants.Anisette.defaultClientInfo : config.clientInfo
+            $0.clientInfo = clientInfo
             $0.userAgent  = config.userAgent.isEmpty ? AppConstants.Anisette.defaultUserAgent : config.userAgent
             if let customLU = config.customLocalUserID, !customLU.isEmpty { $0.localUserID = customLU }
             if let customDev = config.customDeviceID, !customDev.isEmpty { $0.deviceID = customDev }
@@ -172,21 +290,25 @@ public actor AnisetteConfigManager {
     }
     
     public func saveConfig(_ config: AnisetteConfig) {
+        var sanitizedConfig = config
+        sanitizedConfig.clientInfo = Self.sanitizeClientInfo(config.clientInfo)
+
         let encoder = Foundation.JSONEncoder()
         encoder.outputFormatting = .prettyPrinted
-        if let data = try? encoder.encode(config) {
+        if let data = try? encoder.encode(sanitizedConfig) {
             try? data.write(to: configFileURL, options: .atomic)
         }
         let ud = UserDefaults.standard
-        ud.customAnisetteClientInfo   = config.clientInfo
-        ud.customAnisetteUserAgent    = config.userAgent
-        ud.customAnisetteDeviceID     = config.customDeviceID
-        ud.customAnisetteLocalUserID  = config.customLocalUserID
-        ud.customAnisetteLocale       = config.customLocale
-        ud.customAnisetteTimeZone     = config.customTimeZone
-        ud.customAnisetteXcodeVersion = config.customXcodeVersion
-        ud.customAnisetteSerialNumber = config.customSerialNumber
-        ud.customAnisetteRoutingInfo  = config.customRoutingInfo
+        ud.customAnisetteClientInfo   = sanitizedConfig.clientInfo
+        ud.customAnisetteUserAgent    = sanitizedConfig.userAgent
+        ud.customAnisetteDeviceID     = sanitizedConfig.customDeviceID
+        ud.customAnisetteLocalUserID  = sanitizedConfig.customLocalUserID
+        ud.customAnisetteLocale       = sanitizedConfig.customLocale
+        ud.customAnisetteTimeZone     = sanitizedConfig.customTimeZone
+        ud.customAnisetteXcodeVersion = sanitizedConfig.customXcodeVersion
+        ud.customAnisetteSerialNumber = sanitizedConfig.customSerialNumber
+        ud.customAnisetteRoutingInfo  = sanitizedConfig.customRoutingInfo
+        AnisetteDataManager.shared.clearCache()
     }
     
     public func importFromFile(url: URL) throws -> AnisetteConfig {
@@ -256,9 +378,10 @@ public actor AnisetteConfigManager {
         ud.customAnisetteSerialNumber = nil
         ud.customAnisetteRoutingInfo  = nil
         deleteConfigFile()
+        AnisetteDataManager.shared.clearCache()
 
         let config = AnisetteConfig(
-            clientInfo: AppConstants.Anisette.defaultClientInfo,
+            clientInfo: Self.sanitizeClientInfo(AppConstants.Anisette.defaultClientInfo),
             userAgent: AppConstants.Anisette.defaultUserAgent
         )
         return config

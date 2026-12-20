@@ -47,15 +47,13 @@ public actor OnDeviceAnisetteManager {
         debugLog("[OnDeviceAnisetteManager] [Fetch] Fetching on-device Anisette headers...")
 
         let identifierUUID = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
+        let blobKey = AnisetteConfigManager.onDeviceBlobKey
+        let existingAdiPbData = await AnisetteConfigManager.shared.adiBlob(forServerKey: blobKey)
 
-        var existingAdiPbData: Data? = nil
-        if let base64Blob = AnisetteConfigManager.shared.anisetteAdiBlob,
-           let decoded = Data(base64Encoded: base64Blob, options: .ignoreUnknownCharacters),
-           !decoded.isEmpty {
-            existingAdiPbData = decoded
-            debugLog("[OnDeviceAnisetteManager] [Fetch] Reusing existing adi.pb from Keychain (\(decoded.count) bytes)")
+        if let decoded = existingAdiPbData {
+            debugLog("[OnDeviceAnisetteManager] [Fetch] Reusing existing ODA adi.pb from Keychain (\(decoded.count) bytes)")
         } else {
-            debugLog("[OnDeviceAnisetteManager] [Fetch] No existing adi.pb in Keychain -> local in-memory provisioning will be performed")
+            debugLog("[OnDeviceAnisetteManager] [Fetch] No existing ODA adi.pb in Keychain -> local in-memory provisioning will be performed")
         }
 
         let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
@@ -66,16 +64,35 @@ public actor OnDeviceAnisetteManager {
 
         let mode = AnisetteMode.remoteODA(sourceURL: sourceURL, fallbackURL: fallbackURL)
 
-        let (anisetteData, newAdiPb) = try await provider.fetchAnisetteData(
-            mode: mode,
-            identifier: identifierUUID,
-            existingAdiBlob: existingAdiPbData,
-            headers: headers
-        )
+        let anisetteData: ALTAnisetteData
+        let newAdiPb: Data?
+        do {
+            (anisetteData, newAdiPb) = try await provider.fetchAnisetteData(
+                mode: mode,
+                identifier: identifierUUID,
+                existingAdiBlob: existingAdiPbData,
+                headers: headers
+            )
+        } catch {
+            guard existingAdiPbData != nil, AnisetteProvider.shouldReprovision(for: error) else {
+                throw error
+            }
+            debugLog("[OnDeviceAnisetteManager] [Fetch] Stored ODA adi.pb rejected (\(error.localizedDescription)); clearing and reprovisioning once...")
+            provider.clearCache()
+            await AnisetteConfigManager.shared.clearAdiBlob(forServerKey: blobKey)
+            (anisetteData, newAdiPb) = try await provider.fetchAnisetteData(
+                mode: mode,
+                identifier: identifierUUID,
+                existingAdiBlob: nil,
+                headers: headers
+            )
+        }
 
-        if let freshBlob = newAdiPb {
-            AnisetteConfigManager.shared.anisetteAdiBlob = freshBlob.base64EncodedString()
-            debugLog("[OnDeviceAnisetteManager] [Fetch] Fresh local provisioning completed -> saved new adi.pb (\(freshBlob.count) bytes) to Keychain")
+        if let freshBlob = newAdiPb, !freshBlob.isEmpty {
+            await AnisetteConfigManager.shared.saveAdiBlob(freshBlob, forServerKey: blobKey)
+            debugLog("[OnDeviceAnisetteManager] [Fetch] Fresh local provisioning completed -> saved new ODA adi.pb (\(freshBlob.count) bytes) to Keychain")
+        } else if let existingAdiPbData = existingAdiPbData {
+            await AnisetteConfigManager.shared.recordSuccessfulBlobReuse(existingAdiPbData, forServerKey: blobKey)
         }
 
         debugLog("[OnDeviceAnisetteManager] [Fetch] SUCCESS: AnisetteData generated successfully.")

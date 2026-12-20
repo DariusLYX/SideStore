@@ -176,11 +176,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 try await DatabaseManager.shared.start()
                 debugLog("Started DatabaseManager.")
                 
-                debugLog("Reconciling any staged drafts started...")
-                await Self.reconcileSelfReinstallationIfNeeded()
-                debugLog("Reconcile any staged drafts completed.")
-                
-                await WidgetDataManager.publishCurrentInstalledAppsIfNeeded(in: DatabaseManager.shared.viewContext)
+                if DatabaseManager.shared.consumeDidReconcileSelfReinstallation() {
+                    let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
+                    await WidgetDataManager.publishCurrentInstalledApps(in: context)
+                } else {
+                    await WidgetDataManager.publishCurrentInstalledAppsIfNeeded(in: DatabaseManager.shared.viewContext)
+                }
                 
                 if isFirstLaunch
                 {
@@ -648,65 +649,6 @@ private extension AppDelegate {
                 
                 raise(signalNumber)
             }
-        }
-    }
-    
-    static func reconcileSelfReinstallationIfNeeded() {
-        guard let appGroup = Bundle.main.altstoreAppGroup,
-              let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) else {
-            debugLog("[AppDelegate] reconcileSelfReinstallation: Failed to get App Group container.")
-            return
-        }
-        
-        let jsonURL = containerURL.appendingPathComponent("StagedSelfReinstall.json")
-        guard FileManager.default.fileExists(atPath: jsonURL.path) else {
-            debugLog("[AppDelegate] reconcileSelfReinstallation: No staged self-reinstall metadata file found at \(jsonURL.path).")
-            return
-        }
-        
-        defer {
-            try? FileManager.default.removeItem(at: jsonURL)
-        }
-        
-        guard let jsonData = try? Data(contentsOf: jsonURL),
-              let stagedData = (try? JSONSerialization.jsonObject(with: jsonData, options: [])) as? [String: Any] else {
-            debugLog("[AppDelegate] reconcileSelfReinstallation: Failed to read StagedSelfReinstall.json.")
-            return
-        }
-        
-        let lastBundlePath = stagedData["lastBundlePath"] as? String
-        let currBundlePath = Bundle.main.bundlePath
-        debugLog("[AppDelegate] reconcileSelfReinstallation: Current BundlePath: '\(currBundlePath)', Last BundlePath: '\(lastBundlePath ?? "nil")'")
-        
-        if let lastBundlePath, currBundlePath != lastBundlePath {
-            debugLog("[AppDelegate] reconcileSelfReinstallation: App reinstallation confirmed (BundlePath changed)! Applying staged updates to SideStore app in database.")
-            let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
-            context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-            
-            var didSave = false
-            context.performAndWait {
-                do {
-                    if let _ = InstalledApp.deserialize(from: jsonData, format: .json, context: context) {
-                        if context.hasChanges {
-                            try context.save()
-                            didSave = true
-                            debugLog("[AppDelegate] reconcileSelfReinstallation: Database successfully updated and saved.")
-                        }
-                    } else {
-                        debugLog("[AppDelegate] reconcileSelfReinstallation: Failed to restore InstalledApp from staged JSON data.")
-                    }
-                } catch {
-                    debugLog("[AppDelegate] reconcileSelfReinstallation: CoreData error during save: \(error)")
-                }
-            }
-            
-            if didSave {
-                Task {
-                    await WidgetDataManager.publishCurrentInstalledApps(in: context)
-                }
-            }
-        } else {
-            debugLog("[AppDelegate] reconcileSelfReinstallation: BundlePath matched pre-installation path. Reinstallation was not completed or failed.")
         }
     }
 }

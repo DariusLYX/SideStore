@@ -27,8 +27,17 @@ public class DatabaseManager: @unchecked Sendable
     
     private let lock = NSLock()
     private var _isStarted = false
+    private var _didReconcileSelfReinstallation = false
     public var isStarted: Bool {
         self.lock.withLock { self._isStarted }
+    }
+
+    public func consumeDidReconcileSelfReinstallation() -> Bool {
+        self.lock.withLock {
+            let value = self._didReconcileSelfReinstallation
+            self._didReconcileSelfReinstallation = false
+            return value
+        }
     }
     
     private var startTask: Task<Void, Error>?
@@ -121,6 +130,7 @@ public class DatabaseManager: @unchecked Sendable
         }
 
         try await self.persistentContainer.loadPersistentStores()
+        await self.reconcileSelfReinstallationIfNeeded()
         try await self.prepareDatabase()
     }
 
@@ -199,6 +209,106 @@ public class DatabaseManager: @unchecked Sendable
         return activeTeam
     }
 
+    private func reconcileSelfReinstallationIfNeeded() async {
+        guard !Bundle.isAppExtension() else { return }
+        guard let appGroup = Bundle.main.altstoreAppGroup,
+              let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) else {
+            debugLog("[DatabaseManager] reconcileSelfReinstallation: Failed to get App Group container.")
+            return
+        }
+
+        let jsonURL = containerURL.appendingPathComponent("StagedSelfReinstall.json")
+        guard FileManager.default.fileExists(atPath: jsonURL.path) else {
+            debugLog("[DatabaseManager] reconcileSelfReinstallation: No staged self-reinstall metadata file found at \(jsonURL.path).")
+            return
+        }
+
+        defer {
+            try? FileManager.default.removeItem(at: jsonURL)
+        }
+
+        guard let jsonData = try? Data(contentsOf: jsonURL),
+              let stagedData = (try? JSONSerialization.jsonObject(with: jsonData, options: [])) as? [String: Any] else {
+            debugLog("[DatabaseManager] reconcileSelfReinstallation: Failed to read StagedSelfReinstall.json.")
+            return
+        }
+
+        let lastBundlePath = stagedData["lastBundlePath"] as? String
+        let currBundlePath = Bundle.main.bundlePath
+        debugLog("[DatabaseManager] reconcileSelfReinstallation: Current BundlePath: '\(currBundlePath)', Last BundlePath: '\(lastBundlePath ?? "nil")'")
+
+        guard let lastBundlePath, currBundlePath != lastBundlePath else {
+            debugLog("[DatabaseManager] reconcileSelfReinstallation: BundlePath matched pre-installation path. Reinstallation was not completed or failed.")
+            return
+        }
+
+        debugLog("[DatabaseManager] reconcileSelfReinstallation: App reinstallation confirmed (BundlePath changed)! Applying staged updates before prepareDatabase.")
+        let context = self.persistentContainer.newBackgroundContext()
+        context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+
+        let didSave: Bool = await context.perform {
+            do {
+                if let _ = InstalledApp.deserialize(from: jsonData, format: .json, context: context) {
+                    if context.hasChanges {
+                        try context.save()
+                        debugLog("[DatabaseManager] reconcileSelfReinstallation: Database successfully updated and saved.")
+                        return true
+                    }
+                } else {
+                    debugLog("[DatabaseManager] reconcileSelfReinstallation: Failed to restore InstalledApp from staged JSON data.")
+                }
+            } catch {
+                debugLog("[DatabaseManager] reconcileSelfReinstallation: CoreData error during save: \(error)")
+            }
+            return false
+        }
+
+        if didSave {
+            self.lock.withLock { self._didReconcileSelfReinstallation = true }
+        }
+    }
+
+    static func cacheCurrentSideStoreBundle() -> (signature: String, fileURL: URL)? {
+        let bundleURL = Bundle.Info.activeBundleURL
+        guard let localAppBundle = ALTApplication(fileURL: bundleURL) else {
+            debugLog("[DatabaseManager] Failed to load active SideStore app bundle at \(bundleURL.path)")
+            return nil
+        }
+
+        let altstoreAppID = StoreApp.altstoreAppID
+        var extensionBundleIDMap: [String: String] = [:]
+        for appExtension in localAppBundle.appExtensions {
+            let resignedBundleID = appExtension.bundleIdentifier
+            let originalBundleID = resignedBundleID.replacingOccurrences(of: localAppBundle.bundleIdentifier, with: altstoreAppID)
+            extensionBundleIDMap[resignedBundleID] = originalBundleID
+        }
+
+        var cachedResult: (signature: String, fileURL: URL)?
+        FileManager.default.prepareTemporaryURL { temporaryFileURL in
+            do {
+                try FileManager.default.copyItem(at: bundleURL, to: temporaryFileURL)
+
+                guard let tempAppBundle = ALTApplication(fileURL: temporaryFileURL) else {
+                    throw ALTError(.invalidApp)
+                }
+                try tempAppBundle.updateInfoPlist(with: [kCFBundleIdentifierKey as String: altstoreAppID])
+
+                for appExtension in tempAppBundle.appExtensions {
+                    guard let originalBundleID = extensionBundleIDMap[appExtension.bundleIdentifier] else {
+                        throw ALTError(.invalidApp)
+                    }
+                    try appExtension.updateInfoPlist(with: [kCFBundleIdentifierKey as String: originalBundleID])
+                }
+
+                let (signature, targetFileURL) = try CacheAppOperation.cachePayload(for: temporaryFileURL)
+                cachedResult = (signature, targetFileURL)
+            } catch {
+                debugLog("Failed to cache SideStore app bundle: \(error)")
+            }
+        }
+        return cachedResult
+    }
+
     private func prepareDatabase() async throws
     {
         guard !Bundle.isAppExtension() else { return }
@@ -243,9 +353,12 @@ public class DatabaseManager: @unchecked Sendable
             
             let installedApp: InstalledApp
             
-            if let app = storeApp.installedApp
+            if let app = storeApp.installedApp ?? InstalledApp.fetchAltStore(in: context)
             {
                 installedApp = app
+                if installedApp.storeApp == nil {
+                    installedApp.storeApp = storeApp
+                }
             }
             else
             {
@@ -327,29 +440,8 @@ public class DatabaseManager: @unchecked Sendable
             
             installedApp.appExtensions = installedExtensions
             
-            let bundleURL = Bundle.Info.activeBundleURL
-            let altstoreAppID = StoreApp.altstoreAppID
-            let extensionBundleIDMap = installedExtensions.reduce(into: [String: String]()) { dict, ext in
-                dict[ext.resignedBundleIdentifier] = ext.bundleIdentifier
-            }
-            
-            FileManager.default.prepareTemporaryURL { temporaryFileURL in
-                do {
-                    try FileManager.default.copyItem(at: bundleURL, to: temporaryFileURL)
-                    
-                    guard let tempAppBundle = ALTApplication(fileURL: temporaryFileURL) else { throw ALTError(.invalidApp) }
-                    try tempAppBundle.updateInfoPlist(with: [kCFBundleIdentifierKey as String: altstoreAppID])
-                    
-                    for appExtension in tempAppBundle.appExtensions {
-                        guard let originalBundleID = extensionBundleIDMap[appExtension.bundleIdentifier] else { throw ALTError(.invalidApp) }
-                        try appExtension.updateInfoPlist(with: [kCFBundleIdentifierKey as String: originalBundleID])
-                    }
-                    
-                    let (signature, _) = try CacheAppOperation.cachePayload(for: temporaryFileURL)
-                    installedApp.appBundleFingerprint = signature
-                } catch {
-                    debugLog("Failed to cache SideStore app bundle: \(error)")
-                }
+            if let cached = Self.cacheCurrentSideStoreBundle() {
+                installedApp.appBundleFingerprint = cached.signature
             }
             
             let cachedRefreshedDate = installedApp.refreshedDate

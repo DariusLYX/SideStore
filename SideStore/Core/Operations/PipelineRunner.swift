@@ -343,6 +343,21 @@ final class PipelineRunner: Sendable
             context.useMainProfile = app.useMainProfile
             context.customBundleIdentifier = app.customBundleIdentifier
             context.targetAppBundle = ALTApplication(fileURL: app.fileURL)
+
+            if context.targetAppBundle == nil,
+               app.bundleIdentifier == StoreApp.altstoreAppID,
+               let cached = DatabaseManager.cacheCurrentSideStoreBundle()
+            {
+                debugLog("[PipelineRunner] Self-healed missing SideStore cached app bundle (signature: \(cached.signature)).")
+                context.appBundleFingerprint = cached.signature
+                context.targetAppBundle = ALTApplication(fileURL: cached.fileURL)
+                let objectID = app.objectID
+                await group.dbContext.perform {
+                    if let managedApp = try? group.dbContext.existingObject(with: objectID) as? InstalledApp {
+                        managedApp.appBundleFingerprint = cached.signature
+                    }
+                }
+            }
         }
         
         context.beginInstallationHandler = { (installedApp) in

@@ -325,6 +325,7 @@ public extension InstalledApp
             return image
         }
         
+        let isAltStoreApp = (self.bundleIdentifier == StoreApp.altstoreAppID)
         let hasAlternateIcon = self.hasAlternateIcon
         let alternateIconURL = self.alternateIconURL
         let fileURL = self.fileURL
@@ -338,7 +339,13 @@ public extension InstalledApp
             }
             
             let appBundle = ALTApplication(fileURL: fileURL)
-            return appBundle?.icon
+            if let icon = appBundle?.icon {
+                return icon
+            }
+            if isAltStoreApp {
+                return ALTApplication(fileURL: Bundle.Info.activeBundleURL)?.icon ?? UIImage(named: "SideStore")
+            }
+            return nil
         }.value
     }
 
